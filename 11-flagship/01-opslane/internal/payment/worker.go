@@ -43,7 +43,7 @@ func (w Worker) Run(ctx context.Context) error {
 				return nil
 			}
 			if err := w.handler(ctx, job); err != nil {
-				return fmt.Errorf("process payment job: %w", err)
+				return fmt.Errorf("process payment job tenant=%d order=%d ref=%s: %w", job.TenantID, job.OrderID, job.ProviderReference, err)
 			}
 		}
 	}

@@ -190,11 +190,11 @@ func (s *PaymentService) ReconcilePayment(ctx context.Context, input ReconcilePa
 	}
 
 	if isFinalPaymentStatus(currentPayment.Status) && !isFinalPaymentStatus(input.Status) {
-		return models.Payment{}, fmt.Errorf("cannot downgrade payment from %s to %s", currentPayment.Status, input.Status)
+		return models.Payment{}, fmt.Errorf("cannot downgrade payment from %s to %s tenant=%d ref=%s", currentPayment.Status, input.Status, input.TenantID, input.ProviderReference)
 	}
 
 	if isFinalPaymentStatus(currentPayment.Status) && isFinalPaymentStatus(input.Status) && currentPayment.Status != input.Status {
-		return models.Payment{}, fmt.Errorf("cannot change payment from %s to %s; payment is already in final state", currentPayment.Status, input.Status)
+		return models.Payment{}, fmt.Errorf("cannot change payment from %s to %s tenant=%d ref=%s: payment is already in final state", currentPayment.Status, input.Status, input.TenantID, input.ProviderReference)
 	}
 
 	updated, err := s.payments.UpdatePaymentStatus(ctx, input.TenantID, input.ProviderReference, input.Status, input.FailureReason)
@@ -247,7 +247,7 @@ func (s *PaymentService) chargeGateway(ctx context.Context, current models.Payme
 		lastErr = normalizeGatewayError(err)
 	}
 
-	return ProcessPaymentResult{Payment: current, Created: created}, fmt.Errorf("charge payment: %w", lastErr)
+	return ProcessPaymentResult{Payment: current, Created: created}, fmt.Errorf("charge payment tenant=%d order=%d ref=%s: %w", current.TenantID, current.OrderID, current.ProviderReference, lastErr)
 }
 
 // moveOrderToProcessing (Method): transitions the order to Processing status before charging
@@ -258,7 +258,7 @@ func (s *PaymentService) moveOrderToProcessing(ctx context.Context, payment mode
 		Status:   models.OrderStatusProcessing,
 	})
 	if err != nil {
-		return fmt.Errorf("move order to processing: %w", err)
+		return fmt.Errorf("move order to processing tenant=%d order=%d: %w", payment.TenantID, payment.OrderID, err)
 	}
 
 	return nil
@@ -282,7 +282,7 @@ func (s *PaymentService) applyPaymentStatusToOrder(ctx context.Context, payment 
 		Status:   target,
 	})
 	if err != nil {
-		return fmt.Errorf("apply payment status to order: %w", err)
+		return fmt.Errorf("apply payment status=%s to order tenant=%d order=%d: %w", payment.Status, payment.TenantID, payment.OrderID, err)
 	}
 
 	return nil
@@ -296,7 +296,7 @@ func (s *PaymentService) syncPaymentToOrder(ctx context.Context, payment models.
 
 	currentOrder, err := s.orders.GetOrderByID(ctx, payment.TenantID, payment.OrderID)
 	if err != nil {
-		return fmt.Errorf("refresh order for sync: %w", err)
+		return fmt.Errorf("refresh order for sync tenant=%d order=%d payment_status=%s: %w", payment.TenantID, payment.OrderID, payment.Status, err)
 	}
 
 	desiredOrderStatus := func() models.OrderStatus {
@@ -328,7 +328,7 @@ func (s *PaymentService) syncPaymentToOrder(ctx context.Context, payment models.
 		Status:   desiredOrderStatus,
 	})
 	if err != nil {
-		return fmt.Errorf("sync payment to order: %w", err)
+		return fmt.Errorf("sync payment to order tenant=%d order=%d payment_status=%s target_order_status=%s: %w", payment.TenantID, payment.OrderID, payment.Status, desiredOrderStatus, err)
 	}
 
 	return nil
