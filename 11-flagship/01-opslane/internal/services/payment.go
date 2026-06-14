@@ -55,6 +55,19 @@ type PaymentServiceOptions struct {
 type ProcessPaymentResult struct {
 	Payment models.Payment
 	Created bool
+	Trace   ProcessPaymentTrace
+}
+
+// ProcessPaymentTrace (Struct): machine-readable record of which steps executed
+// during a ProcessPayment call, used for diagnostics when failures occur.
+type ProcessPaymentTrace struct {
+	Steps             []string
+	GatewayAttempts   int
+	DuplicateDetected bool
+}
+
+func (t *ProcessPaymentTrace) appendStep(step string) {
+	t.Steps = append(t.Steps, step)
 }
 
 // ReconcilePaymentInput (Struct): carries external webhook data to update asynchronous payment status
@@ -104,38 +117,43 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, job paymentflow.Job
 		return ProcessPaymentResult{}, fmt.Errorf("payment service is not configured")
 	}
 
+	trace := &ProcessPaymentTrace{}
+
 	normalized, err := normalizePaymentJob(job)
 	if err != nil {
 		return ProcessPaymentResult{}, err
 	}
 
+	trace.appendStep("get_order")
 	order, err := s.orders.GetOrderByID(ctx, normalized.TenantID, normalized.OrderID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ProcessPaymentResult{}, ErrOrderNotFound
+			return ProcessPaymentResult{Trace: *trace}, ErrOrderNotFound
 		}
-		return ProcessPaymentResult{}, fmt.Errorf("get payment order: %w", err)
+		return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=get_order: order_id=%d: %w", normalized.OrderID, err)
 	}
 	if order.TotalCents != normalized.AmountCents {
-		return ProcessPaymentResult{}, ErrInvalidPayment
+		return ProcessPaymentResult{Trace: *trace}, ErrInvalidPayment
 	}
 
+	trace.appendStep("check_existing_payment")
 	existing, err := s.payments.GetPaymentByProviderReference(ctx, normalized.TenantID, normalized.ProviderReference)
 	switch {
 	case err == nil:
+		trace.DuplicateDetected = true
 		if !samePaymentTarget(existing, normalized) {
-			return ProcessPaymentResult{}, ErrInvalidPayment
+			return ProcessPaymentResult{Trace: *trace}, ErrInvalidPayment
 		}
 		if err := s.syncPaymentToOrder(ctx, existing, order); err != nil {
-			return ProcessPaymentResult{Payment: existing, Created: false}, err
+			return ProcessPaymentResult{Payment: existing, Created: false, Trace: *trace}, err
 		}
-		return ProcessPaymentResult{Payment: existing, Created: false}, nil
+		return ProcessPaymentResult{Payment: existing, Created: false, Trace: *trace}, nil
 	case !errors.Is(err, sql.ErrNoRows):
-		return ProcessPaymentResult{}, fmt.Errorf("lookup payment by provider reference: %w", err)
+		return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=check_existing_payment: order_id=%d payment_ref=%s: %w", normalized.OrderID, normalized.ProviderReference, err)
 	}
 
 	if order.Status != models.OrderStatusPending && order.Status != models.OrderStatusFailed {
-		return ProcessPaymentResult{}, fmt.Errorf("%w: current status %s", ErrOrderNotPayable, order.Status)
+		return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("%w: current status %s", ErrOrderNotPayable, order.Status)
 	}
 
 	payment := models.Payment{
@@ -146,27 +164,29 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, job paymentflow.Job
 		AmountCents:       normalized.AmountCents,
 	}
 
+	trace.appendStep("create_payment")
 	if err := s.payments.CreatePayment(ctx, &payment); err != nil {
 		if errors.Is(err, db.ErrInvalidReference) {
-			return ProcessPaymentResult{}, ErrOrderNotFound
+			return ProcessPaymentResult{Trace: *trace}, ErrOrderNotFound
 		}
 		if errors.Is(err, db.ErrDuplicateValue) {
+			trace.DuplicateDetected = true
 			existing, lookupErr := s.payments.GetPaymentByProviderReference(ctx, normalized.TenantID, normalized.ProviderReference)
 			if lookupErr != nil {
-				return ProcessPaymentResult{}, fmt.Errorf("load duplicate payment by provider reference: %w", lookupErr)
+				return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=load_duplicate_payment: order_id=%d payment_ref=%s: %w", normalized.OrderID, normalized.ProviderReference, lookupErr)
 			}
 			if !samePaymentTarget(existing, normalized) {
-				return ProcessPaymentResult{}, ErrInvalidPayment
+				return ProcessPaymentResult{Trace: *trace}, ErrInvalidPayment
 			}
 			if err := s.syncPaymentToOrder(ctx, existing, order); err != nil {
-				return ProcessPaymentResult{Payment: existing, Created: false}, err
+				return ProcessPaymentResult{Payment: existing, Created: false, Trace: *trace}, err
 			}
-			return ProcessPaymentResult{Payment: existing, Created: false}, nil
+			return ProcessPaymentResult{Payment: existing, Created: false, Trace: *trace}, nil
 		}
-		return ProcessPaymentResult{}, fmt.Errorf("create payment: %w", err)
+		return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=create_payment: order_id=%d payment_ref=%s: %w", normalized.OrderID, normalized.ProviderReference, err)
 	}
 
-	return s.chargeGateway(ctx, payment, true)
+	return s.chargeGateway(ctx, payment, true, trace)
 }
 
 // ReconcilePayment (Method): handles asynchronous gateway webhook updates and propagates to parent order
@@ -186,7 +206,7 @@ func (s *PaymentService) ReconcilePayment(ctx context.Context, input ReconcilePa
 		if errors.Is(err, sql.ErrNoRows) {
 			return models.Payment{}, ErrPaymentNotFound
 		}
-		return models.Payment{}, fmt.Errorf("lookup payment by provider reference: %w", err)
+		return models.Payment{}, fmt.Errorf("reconcile_payment: step=lookup_payment: payment_ref=%s: %w", input.ProviderReference, err)
 	}
 
 	if isFinalPaymentStatus(currentPayment.Status) && !isFinalPaymentStatus(input.Status) {
@@ -199,24 +219,28 @@ func (s *PaymentService) ReconcilePayment(ctx context.Context, input ReconcilePa
 
 	updated, err := s.payments.UpdatePaymentStatus(ctx, input.TenantID, input.ProviderReference, input.Status, input.FailureReason)
 	if err != nil {
-		return models.Payment{}, fmt.Errorf("update payment status: %w", err)
+		return models.Payment{}, fmt.Errorf("reconcile_payment: step=update_payment_status: payment_ref=%s: %w", input.ProviderReference, err)
 	}
 
 	if err := s.applyPaymentStatusToOrder(ctx, updated); err != nil {
-		return updated, err
+		return updated, fmt.Errorf("reconcile_payment: step=apply_payment_status_to_order: payment_ref=%s: %w", input.ProviderReference, err)
 	}
 
 	return updated, nil
 }
 
 // chargeGateway (Method): executes gateway charge with retries and applies result to payment/order
-func (s *PaymentService) chargeGateway(ctx context.Context, current models.Payment, created bool) (ProcessPaymentResult, error) {
+func (s *PaymentService) chargeGateway(ctx context.Context, current models.Payment, created bool, trace *ProcessPaymentTrace) (ProcessPaymentResult, error) {
+	trace.appendStep("move_order_to_processing")
 	if err := s.moveOrderToProcessing(ctx, current); err != nil {
-		return ProcessPaymentResult{}, err
+		return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=move_order_to_processing: order_id=%d payment_ref=%s: %w", current.OrderID, current.ProviderReference, err)
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < s.options.MaxAttempts; attempt++ {
+		trace.GatewayAttempts++
+		trace.appendStep(fmt.Sprintf("gateway_charge:attempt=%d", attempt+1))
+
 		callCtx, cancel := context.WithTimeout(ctx, s.options.GatewayTimeout)
 		result, err := s.gateway.Charge(callCtx, paymentflow.GatewayRequest{
 			TenantID:          current.TenantID,
@@ -231,23 +255,26 @@ func (s *PaymentService) chargeGateway(ctx context.Context, current models.Payme
 				result.Status = models.PaymentStatusSettled
 			}
 			if !isKnownPaymentStatus(result.Status) {
-				return ProcessPaymentResult{}, ErrInvalidPayment
+				return ProcessPaymentResult{Trace: *trace}, ErrInvalidPayment
 			}
 
+			trace.appendStep("update_payment_status")
 			updated, err := s.payments.UpdatePaymentStatus(ctx, current.TenantID, current.ProviderReference, result.Status, strings.TrimSpace(result.FailureReason))
 			if err != nil {
-				return ProcessPaymentResult{}, fmt.Errorf("update payment after gateway result: %w", err)
+				return ProcessPaymentResult{Trace: *trace}, fmt.Errorf("process_payment: step=update_payment_status: order_id=%d payment_ref=%s: %w", current.OrderID, current.ProviderReference, err)
 			}
+
+			trace.appendStep("apply_payment_status_to_order")
 			if err := s.applyPaymentStatusToOrder(ctx, updated); err != nil {
-				return ProcessPaymentResult{Payment: updated, Created: created}, err
+				return ProcessPaymentResult{Payment: updated, Created: created, Trace: *trace}, fmt.Errorf("process_payment: step=apply_payment_status_to_order: order_id=%d payment_ref=%s: %w", current.OrderID, current.ProviderReference, err)
 			}
-			return ProcessPaymentResult{Payment: updated, Created: created}, nil
+			return ProcessPaymentResult{Payment: updated, Created: created, Trace: *trace}, nil
 		}
 
 		lastErr = normalizeGatewayError(err)
 	}
 
-	return ProcessPaymentResult{Payment: current, Created: created}, fmt.Errorf("charge payment: %w", lastErr)
+	return ProcessPaymentResult{Payment: current, Created: created, Trace: *trace}, fmt.Errorf("process_payment: step=gateway_charge: attempts=%d order_id=%d payment_ref=%s: %w", trace.GatewayAttempts, current.OrderID, current.ProviderReference, lastErr)
 }
 
 // moveOrderToProcessing (Method): transitions the order to Processing status before charging
